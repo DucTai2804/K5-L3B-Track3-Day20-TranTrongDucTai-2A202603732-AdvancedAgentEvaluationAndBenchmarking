@@ -168,8 +168,48 @@ def verify_pilot(out_dir: str | Path, expected_tasks: int = 3) -> list[str]:
         (report the offending task_id/trial/attempt);
       * no record ended with an environment problem: status 'error' or termination_reason 'infra_error'.
     """
-    # TODO(Pre-flight 3 – pilot check): implement the pilot checks listed in the docstring
-    raise NotImplementedError("TODO(Pre-flight 3 – pilot check)")
+    out_dir = Path(out_dir)
+    results_path = out_dir / "results.jsonl"
+    if not results_path.is_file():
+        return [f"missing {results_path}"]
+    recs = read_jsonl(results_path)
+    problems = []
+    distinct_tasks = {r.get("task_id") for r in recs if "task_id" in r}
+    if len(distinct_tasks) != expected_tasks:
+        problems.append(f"expected {expected_tasks} distinct task ids, got {len(distinct_tasks)}")
+
+    expected_hash = fresh_db_hash()
+    for idx, r in enumerate(recs):
+        tid = r.get("task_id", f"row#{idx}")
+        trial = r.get("trial")
+        attempt = r.get("attempt")
+        loc = f"{tid} (trial={trial}, attempt={attempt})"
+
+        missing_or_bad = False
+        for k, typ in PILOT_REQUIRED.items():
+            if k not in r:
+                problems.append(f"{loc}: missing field {k}")
+                missing_or_bad = True
+            elif not isinstance(r[k], typ) or (typ is int and isinstance(r[k], bool)):
+                problems.append(f"{loc}: field {k} has wrong type {type(r[k]).__name__}")
+                missing_or_bad = True
+
+        if not missing_or_bad:
+            if r["status"] not in {"pass", "fail", "error"}:
+                problems.append(f"{loc}: invalid status {r['status']!r}")
+            at = r["agent_tokens"]
+            for tk in ("input", "cached_input", "output"):
+                if tk not in at or not isinstance(at[tk], int) or isinstance(at[tk], bool):
+                    problems.append(f"{loc}: agent_tokens.{tk} missing or not int")
+            st = r["sim_tokens"]
+            for tk in ("input", "output"):
+                if tk not in st or not isinstance(st[tk], int) or isinstance(st[tk], bool):
+                    problems.append(f"{loc}: sim_tokens.{tk} missing or not int")
+            if r["initial_db_hash"] != expected_hash:
+                problems.append(f"{loc}: dirty initial DB hash {r['initial_db_hash']} != {expected_hash}")
+            if r["status"] == "error" or r.get("termination_reason") == "infra_error":
+                problems.append(f"{loc}: environment error (status={r['status']}, termination_reason={r.get('termination_reason')})")
+    return problems
 
 
 def should_fallback(health_events: list[dict], spent_usd: float, budget_usd: float,
@@ -184,5 +224,23 @@ def should_fallback(health_events: list[dict], spent_usd: float, budget_usd: flo
     Return (decision, reason) where reason is a short English sentence that mentions the longest streak in
     minutes (1 decimal) or the budget figures.
     """
-    # TODO(Pre-flight 4 – fallback rule): decide whether to switch to BFCL multi-turn
-    raise NotImplementedError("TODO(Pre-flight 4 – fallback rule)")
+    events = sorted(health_events, key=lambda e: datetime.fromisoformat(e["ts"]))
+    longest_min = 0.0
+    streak_start = None
+    for ev in events:
+        if not ev.get("ok"):
+            ts = datetime.fromisoformat(ev["ts"])
+            if streak_start is None:
+                streak_start = ts
+            else:
+                dur = (ts - streak_start).total_seconds() / 60.0
+                if dur > longest_min:
+                    longest_min = dur
+        else:
+            streak_start = None
+
+    if spent_usd > budget_usd:
+        return True, f"Spend ${spent_usd:.2f} exceeded budget ${budget_usd:.2f} (longest failure streak {longest_min:.1f} min)."
+    if longest_min > window_min:
+        return True, f"Simulator failing continuously for {longest_min:.1f} min (> {window_min:.1f} min)."
+    return False, f"Simulator healthy enough: longest failure streak {longest_min:.1f} min (<= {window_min:.1f} min) and spend ${spent_usd:.2f} <= ${budget_usd:.2f}."
